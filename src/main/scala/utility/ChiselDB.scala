@@ -144,6 +144,46 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
     if (envInFPGA) (init_dummy, insert_dummy) else (init, insert)
   }
 
+  def genGsimCpp: String = {
+    def ports(data: Data, prefix: String): Seq[Seq[RefPort]] = data match {
+      case record: Record =>
+        record.elements.toSeq.reverse.flatMap { case (name, field) =>
+          ports(field, if (prefix.isEmpty) name else s"${prefix}_$name")
+        }
+      case vector: Vec[_] =>
+        // GSIM groups vector elements by leaf field, then expands each field's array dimensions.
+        vector.zipWithIndex.map { case (field, index) => ports(field, s"${prefix}_$index") }
+          .transpose.map(_.flatten).toSeq
+      case field: Element if field.getWidth > 0 => Seq(Seq(RefPort(s"data_$prefix", field.getWidth)))
+      case _: Element => Seq.empty
+    }
+    def cppType(width: Int): String = {
+      Seq(8, 16, 32, 64).find(_ >= width).map(bits => s"uint${bits}_t")
+        .getOrElse(s"unsigned _BitInt(${((width + 63) / 64) * 64})")
+    }
+
+    val columns = get_columns(hw, "")
+    val arguments = ports(hw, "").flatten.map(port => s"${cppType(port.width)} ${port.ref}")
+    val values = columns.map { column =>
+      val offset = columns.filter(_.refPort == column.refPort).indexOf(column) * 64
+      val value = if (offset == 0) column.refPort.ref else s"(${column.refPort.ref} >> $offset)"
+      s"static_cast<uint64_t>($value)"
+    }
+    val parameters = Seq("const char* site", "uint8_t reset", "uint8_t en", "uint64_t stamp") ++ arguments
+    val dpiParameters = columns.map(column => s"uint64_t ${column.field}") ++ Seq("uint64_t stamp", "char* site")
+    val call = (values ++ Seq("stamp", "const_cast<char*>(site)")).mkString(", ")
+    s"""
+       |#ifdef ENABLE_CHISEL_DB
+       |extern "C" void ${tableName}_write(${dpiParameters.mkString(", ")});
+       |#endif
+       |void ${tableName}Writer(${parameters.mkString(", ")}) {
+       |#ifdef ENABLE_CHISEL_DB
+       |  if (en && !reset) ${tableName}_write($call);
+       |#endif
+       |}
+       |""".stripMargin
+  }
+
   def log(data: T, en: Bool, site: String = "", clock: Clock, reset: Reset): Unit = {
     if(!envInFPGA){
       val writer = Module(new TableWriteHelper[T](tableName, hw, site))
@@ -384,6 +424,8 @@ object ChiselDB {
   def addToFileRegisters = {
     FileRegisters.add("chisel_db.h", getCHeader)
     FileRegisters.add("chisel_db.cpp", getCpp)
+    FileRegisters.add("chisel_db_gsim.cpp",
+      "#ifdef GSIM\n#include <cstdint>\n" + table_map.values.map(_.genGsimCpp).mkString("\n") + "#endif\n")
     PerfCCT.addToFileRegisters
   }
 
