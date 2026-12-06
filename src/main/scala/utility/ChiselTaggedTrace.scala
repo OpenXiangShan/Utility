@@ -665,6 +665,7 @@ object TaggedTrace {
        |void CommitInstMeta_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t order_id,
        |                                uint64_t sn, uint64_t block_size) {
        |  if (en && !reset && enable_dump_lifetime) commitInstMeta(order_id, sn, block_size);
+
        |}
        |#endif
        """.stripMargin
