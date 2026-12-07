@@ -65,6 +65,7 @@ class ChiselMapTable[K <: Data, V <: Data] private[utility] (
     require(columns.map(_.name).distinct.size == columns.size, "ChiselMap flattened field name collision")
     require(columns.forall(_.name.matches("[A-Za-z_][A-Za-z0-9_]*")), "Invalid ChiselMap field name")
   }
+
   // Export policy belongs to schema identity, not just the hardware leaf types.
   private[utility] val signature = (fields(keyHw, "key"), fields(valueHw, "value"), sortBy, countBy)
   private val sortIndex = if (sortBy.isEmpty) 0 else valueFields.indexWhere(_.name == s"value_$sortBy")
@@ -106,12 +107,12 @@ class ChiselMapTable[K <: Data, V <: Data] private[utility] (
       val k = keys.slice(lane * keyFields.size, (lane + 1) * keyFields.size).map(_.name).mkString(", ")
       val v = values.slice(lane * valueFields.size, (lane + 1) * valueFields.size).map(_.name).mkString(", ")
       s"""if (en_$lane) {
-         |    auto &target = $symbol[${symbol}_key{{$k}}];
+         |    auto &target = $symbol.entries[${symbol}_key{{$k}}];
          |    const ${symbol}_value increment{{$v}};
          |    for (size_t i = 0; i < increment.size(); ++i) {
          |      if (UINT64_MAX - target[i] < increment[i]) {
          |        target[i] = UINT64_MAX;
-         |        ++${symbol}_overflows;
+         |        ++$symbol.overflows;
          |      } else target[i] += increment[i];
          |    }
          |  }""".stripMargin
@@ -127,17 +128,16 @@ class ChiselMapTable[K <: Data, V <: Data] private[utility] (
     s"""
        |using ${symbol}_key = std::array<uint64_t, ${keyFields.size}>;
        |using ${symbol}_value = std::array<uint64_t, ${valueFields.size}>;
-       |static std::map<${symbol}_key, ${symbol}_value> $symbol;
-       |static uint64_t ${symbol}_overflows = 0;
+       |using ${symbol}_data = ChiselMapData<${symbol}_key, ${symbol}_value>;
+       |static ${symbol}_data $symbol, warmup_$symbol;
        |extern "C" void ${mapName}_map_write(${arguments.mkString(", ")}) {
        |  if (!chiselmap_enabled) return;
        |  (void)site;
        |  $insert
        |}
-       |static void clear_$symbol() { $symbol.clear(); ${symbol}_overflows = 0; }
-       |static bool save_$symbol(const std::string &prefix) {
+       |static bool save_$symbol(const std::string &prefix, const ${symbol}_data &data) {
        |  using Row = std::pair<${symbol}_key, ${symbol}_value>;
-       |  std::vector<Row> rows($symbol.begin(), $symbol.end());
+       |  std::vector<Row> rows(data.entries.begin(), data.entries.end());
        |  std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
        |    if (a.second[$sortIndex] != b.second[$sortIndex]) return a.second[$sortIndex] > b.second[$sortIndex];
        |    return a.first < b.first;
@@ -147,7 +147,7 @@ class ChiselMapTable[K <: Data, V <: Data] private[utility] (
        |  if (!csv || !text) { std::cerr << "ChiselMap: cannot open " << base << std::endl; return false; }
        |  csv << "$csvHeader\\n";
        |  text << "$mapName: sorted by ${valueFields(sortIndex).name} (descending), rows=" << rows.size()
-       |       << ", saturated additions=" << ${symbol}_overflows << "\\nrank share(%) $textHeader\\n";
+       |       << ", saturated additions=" << data.overflows << "\\nrank share(%) $textHeader\\n";
        |  long double total = 0;
        |  for (const auto &row : rows) total += row.second[$sortIndex];
        |  size_t rank = 0;
@@ -251,11 +251,16 @@ object ChiselMap {
     |void init_map(bool enabled);
     |bool save_maps(const char *prefix);
     |bool warmup_save_maps(const char *prefix);
+    |enum class ChiselMapWarmupRetry { NotPending, Saved, Failed };
+    |ChiselMapWarmupRetry retry_warmup_save_maps(const char *prefix);
     |#endif
     |""".stripMargin
 
   def getCpp: String = {
     val active = tables.values.filter(_.enabled).toSeq
+    val symbols = active.map(t => s"map_${t.mapName}")
+    def tableLines(lines: String => String): String = symbols.map(lines).mkString("\n  ")
+
     s"""#include "chisel_map.h"
        |#include <algorithm>
        |#include <array>
@@ -267,22 +272,46 @@ object ChiselMap {
        |#include <string>
        |#include <utility>
        |#include <vector>
+       |template <typename Key, typename Value>
+       |struct ChiselMapData {
+       |  std::map<Key, Value> entries;
+       |  uint64_t overflows = 0;
+       |};
        |static bool chiselmap_enabled = false;
+       |static bool warmup_pending = false;
        |${active.map(_.cpp).mkString("\n")}
+       |static void clear_warmup_maps() {
+       |  ${tableLines(name => s"warmup_$name = {};")}
+       |  warmup_pending = false;
+       |}
        |void init_map(bool enabled) {
        |  chiselmap_enabled = enabled;
-       |  ${active.map(t => s"clear_map_${t.mapName}();").mkString("\n  ")}
+       |  ${tableLines(name => s"$name = {};")}
+       |  clear_warmup_maps();
        |}
        |bool save_maps(const char *prefix) {
        |  if (!chiselmap_enabled) return true;
+       |  (void)prefix;
        |  bool ok = true;
-       |  ${active.map(t => s"ok = save_map_${t.mapName}(prefix) && ok;").mkString("\n  ")}
+       |  ${tableLines(name => s"ok = save_$name(prefix, $name) && ok;")}
        |  return ok;
        |}
+       |ChiselMapWarmupRetry retry_warmup_save_maps(const char *prefix) {
+       |  if (!warmup_pending) return ChiselMapWarmupRetry::NotPending;
+       |  (void)prefix;
+       |  bool ok = true;
+       |  ${tableLines(name => s"ok = save_$name(prefix, warmup_$name) && ok;")}
+       |  if (!ok) return ChiselMapWarmupRetry::Failed;
+       |  clear_warmup_maps();
+       |  return ChiselMapWarmupRetry::Saved;
+       |}
        |bool warmup_save_maps(const char *prefix) {
-       |  const bool ok = save_maps(prefix);
-       |  ${active.map(t => s"clear_map_${t.mapName}();").mkString("\n  ")}
-       |  return ok;
+       |  if (!chiselmap_enabled) return true;
+       |  if (warmup_pending) return false;
+       |  // Move the old counters aside before exporting so formal collection starts at zero.
+       |  ${tableLines(name => s"std::swap($name, warmup_$name);")}
+       |  warmup_pending = true;
+       |  return retry_warmup_save_maps(prefix) == ChiselMapWarmupRetry::Saved;
        |}
        |""".stripMargin
   }
