@@ -215,7 +215,7 @@ object TaggedTrace {
   }
 
   def tick(clock: Clock, reset: Reset) {
-    if (enableCCT) {
+    if (enableCCT && !ChiselDB.isGSIM) {
       val m = Module(new GlobalSimNegedge)
       m.io.clock := clock
       m.io.reset := reset
@@ -374,6 +374,11 @@ object TaggedTrace {
        |
        |// export to xspdb
        |extern std::vector<InstMeta*> lastCommittedInsts;
+       |
+       |#ifdef GSIM
+       |#define CHISEL_DB_GSIM_PERFCCT
+       |void perfcct_gsim_tick();
+       |#endif
        |
        |#endif
        """.stripMargin
@@ -636,6 +641,32 @@ object TaggedTrace {
        |    perfCCT->commitMeta(order_id, sn, block_size);
        |  }
        |}
+       |
+       |#ifdef GSIM
+       |// The simulator calls this after all instruction trace callbacks for the cycle.
+       |void perfcct_gsim_tick() {
+       |  if (enable_dump_lifetime) globalSimNegedge();
+       |}
+       |
+       |void CreateInstMeta_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t &sn,
+       |                                uint64_t order_id, uint64_t pc, uint64_t instcode) {
+       |  sn = en && !reset && enable_dump_lifetime ? createInstMeta(order_id, pc, instcode) : 0;
+       |}
+       |
+       |void UpdateInstPos_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t sn, uint64_t uopIdx, uint64_t pos) {
+       |  if (en && !reset && enable_dump_lifetime) updateInstPos(sn, uopIdx, static_cast<InstPos>(pos));
+       |}
+       |
+       |void UpdateInstMeta_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t sn, uint64_t uopIdx,
+       |                                uint64_t meta, uint64_t data) {
+       |  if (en && !reset && enable_dump_lifetime) updateInstMeta(sn, uopIdx, meta, data);
+       |}
+       |
+       |void CommitInstMeta_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t order_id,
+       |                                uint64_t sn, uint64_t block_size) {
+       |  if (en && !reset && enable_dump_lifetime) commitInstMeta(order_id, sn, block_size);
+       |}
+       |#endif
        """.stripMargin
   }
 

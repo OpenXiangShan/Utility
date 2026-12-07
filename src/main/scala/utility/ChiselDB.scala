@@ -23,7 +23,13 @@ import chisel3.util._
 trait HasTableUtils {
   case class RefPort(ref: String, width: Int)
 
-  case class Column(field: String, refPort: RefPort, vExpr: String)
+  case class Column(field: String, refPort: RefPort, low: Int, high: Int, source: Element) {
+    def vExpr: String =
+      if (refPort.width <= 64) refPort.ref else s"${refPort.ref}[$high : $low]"
+
+    def value: UInt =
+      if (refPort.width <= 64) source.asUInt else source.asUInt(high, low)
+  }
 
   def get_columns(in: Data, prefix: String): List[Column] = {
     in match {
@@ -45,7 +51,6 @@ trait HasTableUtils {
           .toList
       case elm: Element =>
         require(elm.widthKnown, s"width of ${elm.name} is unknown!")
-        val ui = elm.asUInt
 
         /*
           if ui is larger than 64-bit, we need to split it
@@ -63,17 +68,17 @@ trait HasTableUtils {
             Range(begin, begin + 64) +: split_ui(w - 64, begin + 64)
         }
 
-        val ranges = split_ui(ui.getWidth)
-        val refPort = RefPort("data_" + prefix, ui.getWidth)
-        if (ui.getWidth == 0) {
+        val ranges = split_ui(elm.getWidth)
+        val refPort = RefPort("data_" + prefix, elm.getWidth)
+        if (elm.getWidth == 0) {
           List()
         } else if (ranges.size == 1) {
-          List(Column(prefix, refPort, refPort.ref))
+          List(Column(prefix, refPort, 0, elm.getWidth - 1, elm))
         } else {
           ranges.zipWithIndex
             .map({
               case (r, i) =>
-                Column(prefix + "_" + i, refPort, s"${refPort.ref}[${r.end - 1} : ${r.start}]")
+                Column(prefix + "_" + i, refPort, r.start, r.end - 1, elm)
             })
             .toList
         }
@@ -110,7 +115,7 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
          |extern "C" void ${tableName}_write(
          |  ${cols.map(c => "uint64_t " + c).mkString("", ",\n  ", ",")}
          |  uint64_t stamp,
-         |  char *site
+         |  const char *site
          |) {
          |  if(!dump || !enable_dump_$tableName) return;
          |
@@ -138,22 +143,44 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
          |extern "C" void ${tableName}_write(
          |  ${cols.map(c => "uint64_t " + c).mkString("", ",\n  ", ",")}
          |  uint64_t stamp,
-         |  char *site
+         |  const char *site
          |) {}
          |""".stripMargin
-    if (envInFPGA) (init_dummy, insert_dummy) else (init, insert)
+    val dataArgs = cols.indices.map(i => s"data_$i")
+    val gsimWriter =
+      s"""
+         |#ifdef GSIM
+         |void ${tableName}Writer(const char *site, uint8_t reset, uint8_t en, uint64_t stamp${
+          dataArgs.map(arg => s", uint64_t $arg").mkString
+        }) {
+         |  if (en && !reset) ${tableName}_write(${(dataArgs ++ Seq("stamp", "site")).mkString(", ")});
+         |}
+         |#endif
+         |""".stripMargin
+    if (envInFPGA) (init_dummy, insert_dummy)
+    else (init, if (ChiselDB.isGSIM) insert + gsimWriter else insert)
   }
 
   def log(data: T, en: Bool, site: String = "", clock: Clock, reset: Reset): Unit = {
     if(!envInFPGA){
-      val writer = Module(new TableWriteHelper[T](tableName, hw, site))
       val cnt = RegInit(0.U(64.W))
       cnt := cnt + 1.U
-      writer.io.clock := clock
-      writer.io.reset := reset
-      writer.io.en := en
-      writer.io.stamp := cnt
-      writer.io.data := data
+      if (ChiselDB.isGSIM) {
+        val columns = get_columns(data, "")
+        val writer = Module(new GsimTableWriteHelper(tableName, site, columns.size))
+        writer.io.clock := clock
+        writer.io.reset := reset
+        writer.io.en := en
+        writer.io.stamp := cnt
+        writer.io.data.zip(columns).foreach { case (port, column) => port := column.value }
+      } else {
+        val writer = Module(new TableWriteHelper[T](tableName, hw, site))
+        writer.io.clock := clock
+        writer.io.reset := reset
+        writer.io.en := en
+        writer.io.stamp := cnt
+        writer.io.data := data
+      }
     }
   }
 
@@ -165,6 +192,20 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
     log(data.bits, data.fire, site, clock, reset)
   }
 
+}
+
+// GSIM passes the site parameter first and one uint64_t argument per column.
+private class GsimTableWriteHelper(tableName: String, site: String, columns: Int)
+    extends BlackBox(Map("site" -> StringParam(site))) {
+  val io = IO(new Bundle {
+    val clock = Input(Clock())
+    val reset = Input(Reset())
+    val en = Input(Bool())
+    val stamp = Input(UInt(64.W))
+    val data = Input(Vec(columns, UInt(64.W)))
+  })
+
+  override def desiredName: String = s"${tableName}Writer"
 }
 
 private class TableWriteHelper[T <: Record](tableName: String, hw: T, site: String)
@@ -227,10 +268,11 @@ object ChiselDB {
 
   private val table_map = scala.collection.mutable.Map[String, Table[_]]()
   private var enable = false
+  private[utility] var isGSIM = false
 
-  def init(enable: Boolean): Unit = {
-    // Not needed at the moment
+  def init(enable: Boolean, gsim: Boolean = false): Unit = {
     this.enable = enable
+    isGSIM = gsim
     PerfCCT.init(enable)
   }
 
