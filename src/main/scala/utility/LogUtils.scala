@@ -197,8 +197,11 @@ object XSError extends LogHelper(XSLogLevel.ERROR)
 
 private class LogPerfEndpoint()(implicit p: Parameters) extends Module {
   val io = IO(Input(new LogPerfIO))
+  // Each default print sink can be placed with the counter that supplies its value.
+  private val printGroupSize = sys.env.get("XS_LOGPERF_PRINTF_GROUP_SIZE").fold(1)(_.toInt)
+  require(printGroupSize > 0, "XS_LOGPERF_PRINTF_GROUP_SIZE must be positive")
   def concatAndPrint(infos: Seq[LogPerfParam]): Unit = {
-    infos.grouped(1000).foreach { infos =>
+    infos.grouped(printGroupSize).foreach { infos =>
       val pable = infos.map { info =>
         val commonInfo = p"[${info.debugLevel}][time=${io.timer}] ${info.moduleTag}: "
         (if (info.prefix) commonInfo else p"") + Printable.pack(info.fmt, info.data: _*)
@@ -210,7 +213,7 @@ private class LogPerfEndpoint()(implicit p: Parameters) extends Module {
   // To collect deferred call from XSPerf/..., invoke all registered caller
   XSLog.invokeCallerWithClock(io, reset, clock)
   XSLog.invokeCaller(io)
-  // Group printfs with same cond to reduce system tasks for better thread schedule
+  // Entries with the same condition share their enable.
   XSLog.tapInfos.groupBy(_.cond).values.foreach { infos =>
     val cond = infos.head.cond
     val errs = infos.filter(_.debugLevel == XSLogLevel.ERROR)
