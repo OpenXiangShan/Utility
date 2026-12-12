@@ -636,6 +636,32 @@ object TaggedTrace {
        |    perfCCT->commitMeta(order_id, sn, block_size);
        |  }
        |}
+       |
+       |#ifdef GSIM
+       |void GlobalSimNegedge_DPIC_Helper(uint8_t reset, uint8_t en) {
+       |  if (!reset && en) globalSimNegedge();
+       |}
+       |
+       |void CreateInstMeta_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t& sn,
+       |                                uint64_t order_id, uint64_t pc, uint64_t instcode) {
+       |  sn = (!reset && en) ? createInstMeta(order_id, pc, instcode) : 0;
+       |}
+       |
+       |void UpdateInstPos_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t sn,
+       |                               uint64_t uopIdx, uint64_t pos) {
+       |  if (!reset && en) updateInstPos(sn, uopIdx, static_cast<InstPos>(pos));
+       |}
+       |
+       |void UpdateInstMeta_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t sn,
+       |                                uint64_t uopIdx, uint64_t meta, uint64_t data) {
+       |  if (!reset && en) updateInstMeta(sn, uopIdx, meta, data);
+       |}
+       |
+       |void CommitInstMeta_DPIC_Helper(uint8_t reset, uint8_t en, uint64_t order_id,
+       |                                uint64_t sn_first, uint64_t block_num_insts) {
+       |  if (!reset && en) commitInstMeta(order_id, sn_first, block_num_insts);
+       |}
+       |#endif
        """.stripMargin
   }
 
