@@ -51,6 +51,7 @@ object MemReqSource extends Enumeration {
   // treating CUTE traffic as ordinary CPU requests.
   val MatrixRead = Value("MatrixRead")
   val MatrixWrite = Value("MatrixWrite")
+  val Prefetch2L2PRISM = Value("Prefetch2L2PRISM")
   val ReqSourceCount = Value("ReqSourceCount")
 
   val reqSourceBits = log2Ceil(ReqSourceCount.id)
@@ -81,6 +82,7 @@ object MemReqSource extends Enumeration {
     reqSource === Prefetch2L2Berti.id.U ||
     reqSource === Prefetch2L2NL.id.U ||
     reqSource === Prefetch2L2CDP.id.U ||
+    reqSource === Prefetch2L2PRISM.id.U ||
     reqSource === Prefetch2L2Matrix.id.U ||
     reqSource === Prefetch2L2Unknown.id.U
   }
