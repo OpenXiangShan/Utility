@@ -79,9 +79,11 @@ object Constantin extends ConstantinParams {
   private val initMap = scala.collection.mutable.Map[String, BigInt]()
   private val objectName = "constantin"
   private var enable = true
+  private var runtimeNames = Set.empty[String]
 
-  def init(enable: Boolean): Unit = {
+  def init(enable: Boolean, runtimeNames: Set[String] = Set.empty): Unit = {
     this.enable = enable
+    this.runtimeNames = runtimeNames
   }
 
   def createRecord(constName: String, initValue: Boolean): Bool = {
@@ -91,7 +93,7 @@ object Constantin extends ConstantinParams {
   def createRecord(constName: String, initValue: BigInt = 0): UInt = {
     initMap(constName) = initValue
 
-    if (!this.enable) {
+    if (!this.enable && !runtimeNames.contains(constName)) {
       println(s"Constantin initRead: $constName = $initValue")
       initValue.U(UIntWidth.W)
     } else {
