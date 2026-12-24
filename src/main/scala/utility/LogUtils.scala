@@ -163,11 +163,17 @@ object XSLog extends XSLogTap {
   def invokeCaller(ctrl: LogPerfIO): Unit = callBacks.foreach(caller => caller(ctrl))
   def invokeCallerWithClock(ctrl: LogPerfIO, reset: Reset, clock: Clock) = callBacksWithClock.foreach(caller => caller(ctrl, reset, clock))
 
+  private var replacements = Vector.empty[(String, String)]
+
   // Should only be called during firrtl phase(ChiselStage)
   // PathName can not be accessed until circuit elaboration
   def replaceFIRStr(str: String): String = {
-    logModules.foldLeft(str) { case (acc, mod) =>
-      acc.replace(mod.toString, mod.pathName)
+    // Modules are only appended. Resolve paths after elaboration, once per module list.
+    if (replacements.size != logModules.size) {
+      replacements = logModules.iterator.map(m => (m.toString, m.pathName)).toVector
+    }
+    replacements.foldLeft(str) { case (acc, (tag, path)) =>
+      acc.replace(tag, path)
     }
   }
 }
