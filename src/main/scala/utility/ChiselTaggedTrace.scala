@@ -208,23 +208,25 @@ object TaggedTrace {
     val OtherReplay = Value("O")
   }
 
-  var enableCCT = false
-  
-  def init(enable: Boolean) {
-    enableCCT = enable
+  trait Backend {
+    def tick(clock: Clock, reset: Reset): Unit = {}
+    def createInstMetaAtFetch(order_id: UInt, pc: UInt, code: UInt, en: Bool, clock: Clock, reset: Reset): UInt = 0.U
+    def updateInstPos(seq: InstSeqNum, pos: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {}
+    def updateInstMeta(seq: InstSeqNum, meta: UInt, data: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {}
+    def commitInstMeta(order_id: UInt, sn: UInt, block_size: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {}
   }
 
-  def tick(clock: Clock, reset: Reset) {
-    if (enableCCT && !ChiselDB.isGSIM) {
-      val m = Module(new GlobalSimNegedge)
-      m.io.clock := clock
-      m.io.reset := reset
-      m.io.en := true.B
+  private object DpiBackend extends Backend {
+    override def tick(clock: Clock, reset: Reset): Unit = {
+      if (!ChiselDB.isGSIM) {
+        val m = Module(new GlobalSimNegedge)
+        m.io.clock := clock
+        m.io.reset := reset
+        m.io.en := true.B
+      }
     }
-  }
 
-  def createInstMetaAtFetch(order_id: UInt, pc: UInt, code: UInt, en: Bool, clock: Clock, reset: Reset): UInt = {
-    if (enableCCT) {
+    override def createInstMetaAtFetch(order_id: UInt, pc: UInt, code: UInt, en: Bool, clock: Clock, reset: Reset): UInt = {
       val m = Module(new CreateInstMeta)
       m.io.clock := clock
       m.io.reset := reset
@@ -232,13 +234,10 @@ object TaggedTrace {
       m.io.order_id := order_id
       m.io.pc := pc
       m.io.instcode := code
-      return m.io.sn
+      m.io.sn
     }
-    return 0.U
-  }
 
-  def updateInstPos(seq: InstSeqNum, pos: UInt, en: Bool, clock: Clock, reset: Reset) {
-    if (enableCCT) {
+    override def updateInstPos(seq: InstSeqNum, pos: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {
       val m = Module(new UpdateInstPos)
       m.io.clock := clock
       m.io.reset := reset
@@ -247,6 +246,51 @@ object TaggedTrace {
       m.io.uopIdx := seq.uopIdx
       m.io.pos := pos
     }
+
+    override def updateInstMeta(seq: InstSeqNum, meta: UInt, data: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {
+      val m = Module(new UpdateInstMeta)
+      m.io.clock := clock
+      m.io.reset := reset
+      m.io.en := en
+      m.io.sn := seq.seqNum
+      m.io.uopIdx := seq.uopIdx
+      m.io.meta := meta
+      m.io.data := data
+    }
+
+    override def commitInstMeta(order_id: UInt, sn: UInt, block_size: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {
+      val m = Module(new CommitInstMeta)
+      m.io.clock := clock
+      m.io.reset := reset
+      m.io.en := en
+      m.io.order_id := order_id
+      m.io.sn_first := sn
+      m.io.block_num_insts := block_size
+    }
+  }
+
+  private var backend: Option[Backend] = None
+
+  def enableCCT: Boolean = backend.contains(DpiBackend)
+
+  def setBackend(b: Option[Backend]): Unit = {
+    backend = b
+  }
+
+  def init(enable: Boolean) {
+    backend = if (enable) Some(DpiBackend) else None
+  }
+
+  def tick(clock: Clock, reset: Reset) {
+    backend.foreach(_.tick(clock, reset))
+  }
+
+  def createInstMetaAtFetch(order_id: UInt, pc: UInt, code: UInt, en: Bool, clock: Clock, reset: Reset): UInt = {
+    backend.map(_.createInstMetaAtFetch(order_id, pc, code, en, clock, reset)).getOrElse(0.U)
+  }
+
+  def updateInstPos(seq: InstSeqNum, pos: UInt, en: Bool, clock: Clock, reset: Reset) {
+    backend.foreach(_.updateInstPos(seq, pos, en, clock, reset))
   }
 
   def updateInstPos(sn: UInt, pos: UInt, en: Bool, clock: Clock, reset: Reset) {
@@ -257,16 +301,7 @@ object TaggedTrace {
   }
 
   def updateInstMeta(seq: InstSeqNum, meta: UInt, data: UInt, en: Bool, clock: Clock, reset: Reset) {
-    if (enableCCT) {
-      val m = Module(new UpdateInstMeta)
-      m.io.clock := clock
-      m.io.reset := reset
-      m.io.en := en
-      m.io.sn := seq.seqNum
-      m.io.uopIdx := seq.uopIdx
-      m.io.meta := meta
-      m.io.data := data
-    }
+    backend.foreach(_.updateInstMeta(seq, meta, data, en, clock, reset))
   }
 
   def updateInstMeta(sn: UInt, meta: UInt, data: UInt, en: Bool, clock: Clock, reset: Reset) {
@@ -277,15 +312,7 @@ object TaggedTrace {
   }
 
   def commitInstMeta(order_id: UInt, sn: UInt, block_size: UInt, en: Bool, clock: Clock, reset: Reset) {
-    if (enableCCT) {
-      val m = Module(new CommitInstMeta)
-      m.io.clock := clock
-      m.io.reset := reset
-      m.io.en := en
-      m.io.order_id := order_id
-      m.io.sn_first := sn
-      m.io.block_num_insts := block_size
-    }
+    backend.foreach(_.commitInstMeta(order_id, sn, block_size, en, clock, reset))
   }
 
   def getCHeader: String = {

@@ -162,7 +162,9 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
   }
 
   def log(data: T, en: Bool, site: String = "", clock: Clock, reset: Reset): Unit = {
-    if(!envInFPGA){
+    if (PldmTrace.accepts(tableName)) {
+      PldmTrace.log(tableName, site, data, en, clock, reset)
+    } else if (!envInFPGA) {
       val cnt = RegInit(0.U(64.W))
       cnt := cnt + 1.U
       if (ChiselDB.isGSIM) {
@@ -273,6 +275,7 @@ object ChiselDB {
   def init(enable: Boolean, gsim: Boolean = false): Unit = {
     this.enable = enable
     isGSIM = gsim
+    PldmTrace.init(Set.empty, 1024)
     PerfCCT.init(enable)
   }
 
