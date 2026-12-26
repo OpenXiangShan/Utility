@@ -130,7 +130,7 @@ object TLLogger {
     log.data := d.data.asTypeOf(log.data)
   }
 
-  def track(in: TLBundle, edge: TLEdgeIn, clock: Clock, reset: Reset)(name: String) = {
+  def track(in: TLBundle, edge: TLEdgeIn, clock: Clock, reset: Reset)(name: String): Unit = VerificationLayers.db {
     val numClients = edge.client.endSourceId
 
     // Acquire/Get -> Grant
@@ -138,7 +138,7 @@ object TLLogger {
     // Release -> ReleaseAck
     val c_d_addrs = Reg(Vec(numClients, UInt(edge.bundle.addressBits.W)))
     val a_log, b_log, c_log, d_log = WireInit(0.U.asTypeOf(new TLLog))
-    val a_writer, b_writer, c_writer, d_writer = Module(new TLLogWriter(name))
+    val a_writer, b_writer, c_writer, d_writer = VerificationLayers.elideNestedLayers { Module(new TLLogWriter(name)) }
 
     def connect(writer: TLLogWriter, log: TLLog, wen: Bool) = {
       writer.io.bits.channel := log.channel
