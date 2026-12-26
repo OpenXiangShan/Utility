@@ -60,10 +60,14 @@ object XSPerfAccumulate extends HasRegularPerfName with XSLogTap {
   private val perfInfos = ListBuffer.empty[(Option[BaseModule], String, UInt)]
   def apply(perfName: String, perfCnt: UInt, perfLevel: XSPerfLevel = XSPerfLevel.VERBOSE)
            (implicit p: Parameters): Unit = {
+    apply(perfName, perfCnt, perfLevel, chisel3.XSCompatibility.currentModule)
+  }
+  def apply(perfName: String, perfCnt: UInt, perfLevel: XSPerfLevel, module: Option[BaseModule])
+           (implicit p: Parameters): Unit = {
     judgeName(perfName)
     if (p(PerfCounterOptionsKey).enablePerfPrint && perfLevel >= p(PerfCounterOptionsKey).perfLevel) {
       if(perfInfos.isEmpty) XSLog.registerCaller(collect)
-      perfInfos += ((chisel3.XSCompatibility.currentModule, perfName, perfCnt))
+      perfInfos += ((module, perfName, VerificationLayers.exportIfInDebug(perfCnt)))
     }
   }
   def collect(ctrl: LogPerfIO)(implicit p: Parameters): Unit = {
@@ -158,7 +162,7 @@ object XSPerfReference extends HasRegularPerfName with XSLogTap {
     judgeName(perfName)
     if (p(PerfCounterOptionsKey).enablePerfPrint && perfLevel >= p(PerfCounterOptionsKey).perfLevel) {
       if(perfInfos.isEmpty) XSLog.registerCaller(collect)
-      perfInfos += ((chisel3.XSCompatibility.currentModule, perfName, perfOut))
+      perfInfos += ((chisel3.XSCompatibility.currentModule, perfName, VerificationLayers.exportIfInDebug(perfOut)))
     }
   }
   def collect(ctrl: LogPerfIO)(implicit p: Parameters): Unit = {
@@ -193,7 +197,13 @@ object XSPerfHistogram extends HasRegularPerfName with XSLogTap {
     judgeName(perfName)
     if (p(PerfCounterOptionsKey).enablePerfPrint && perfLevel >= p(PerfCounterOptionsKey).perfLevel) {
       if(perfHistInfos.isEmpty) XSLog.registerCaller(collect)
-      perfHistInfos += ((chisel3.XSCompatibility.currentModule, perfName, perfCnt, enable, start, stop, step, left_strict, right_strict))
+      perfHistInfos += ((
+        chisel3.XSCompatibility.currentModule,
+        perfName,
+        VerificationLayers.exportIfInDebug(perfCnt),
+        VerificationLayers.exportIfInDebug(enable),
+        start, stop, step, left_strict, right_strict
+      ))
     }
   }
   def collect(ctrl: LogPerfIO)(implicit p: Parameters): Unit = {
@@ -274,7 +284,12 @@ object XSPerfMin extends HasRegularPerfName with XSLogTap {
     judgeName(perfName)
     if (p(PerfCounterOptionsKey).enablePerfPrint && perfLevel >= p(PerfCounterOptionsKey).perfLevel) {
       if (perfMinInfos.isEmpty) XSLog.registerCaller(collect)
-      perfMinInfos += ((chisel3.XSCompatibility.currentModule, perfName, perfCnt, enable))
+      perfMinInfos += ((
+        chisel3.XSCompatibility.currentModule,
+        perfName,
+        VerificationLayers.exportIfInDebug(perfCnt),
+        VerificationLayers.exportIfInDebug(enable)
+      ))
     }
   }
 
@@ -301,7 +316,12 @@ object XSPerfMax extends HasRegularPerfName with XSLogTap {
     judgeName(perfName)
     if (p(PerfCounterOptionsKey).enablePerfPrint && perfLevel >= p(PerfCounterOptionsKey).perfLevel) {
       if(perfMaxInfos.isEmpty) XSLog.registerCaller(collect)
-      perfMaxInfos += ((chisel3.XSCompatibility.currentModule, perfName, perfCnt, enable))
+      perfMaxInfos += ((
+        chisel3.XSCompatibility.currentModule,
+        perfName,
+        VerificationLayers.exportIfInDebug(perfCnt),
+        VerificationLayers.exportIfInDebug(enable)
+      ))
     }
   }
 
@@ -368,7 +388,7 @@ object XSPerfRolling extends HasRegularPerfName {
     reset: Reset
   )(implicit p: Parameters): Unit = {
     judgeName(perfName)
-    if (p(PerfCounterOptionsKey).enablePerfDB) {
+    if (p(PerfCounterOptionsKey).enablePerfDB) VerificationLayers.db {
       val tableName = perfName + "_rolling_" + p(PerfCounterOptionsKey).perfDBHartID.toString
       val rollingTable = ChiselDB.createTable(tableName, new RollingEntry(), basicDB=true)
 
@@ -400,7 +420,7 @@ object XSPerfRolling extends HasRegularPerfName {
     reset: Reset
   )(implicit p: Parameters): Unit = {
     judgeName(perfName)
-    if (p(PerfCounterOptionsKey).enablePerfDB) {
+    if (p(PerfCounterOptionsKey).enablePerfDB) VerificationLayers.db {
       val tableName = perfName + "_rolling_" + p(PerfCounterOptionsKey).perfDBHartID.toString
       val rollingTable = ChiselDB.createTable(tableName, new RollingEntry(), basicDB=true)
 
@@ -434,7 +454,7 @@ object XSPerfRolling extends HasRegularPerfName {
     reset: Reset
   )(implicit p: Parameters): Unit = {
     judgeName(perfName)
-    if (p(PerfCounterOptionsKey).enablePerfDB) {
+    if (p(PerfCounterOptionsKey).enablePerfDB) VerificationLayers.db {
       val tableName = perfName + "_rolling_" + p(PerfCounterOptionsKey).perfDBHartID.toString
       val rollingTable = ChiselDB.createTable(tableName, new RollingEntry(), basicDB=true)
 
@@ -520,7 +540,7 @@ object ArbPerf {
     val n = valids.size
     if (n == 0) {
       ()
-    } else {
+    } else VerificationLayers.debug {
       XSPerfHistogram(s"${name}ArbConflict", PopCount(valids), VecInit(valids).asUInt.orR, 1, n + 1)
       val zeroBuckets = (0.until(n * 2).map(x => (0.U, x)) :+ (0.U, n * 2))
       valids.zip(readys).zipWithIndex.map { case ((v, r), i) =>

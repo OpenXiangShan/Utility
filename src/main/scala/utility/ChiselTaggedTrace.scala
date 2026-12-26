@@ -215,7 +215,7 @@ object TaggedTrace {
   }
 
   def tick(clock: Clock, reset: Reset) {
-    if (enableCCT && !ChiselDB.isGSIM) {
+    if (enableCCT && !ChiselDB.isGSIM) VerificationLayers.db {
       val m = Module(new GlobalSimNegedge)
       m.io.clock := clock
       m.io.reset := reset
@@ -223,6 +223,7 @@ object TaggedTrace {
     }
   }
 
+  // Returns a sequence number consumed by the pipeline, so it cannot live inside a read-only layer.
   def createInstMetaAtFetch(order_id: UInt, pc: UInt, code: UInt, en: Bool, clock: Clock, reset: Reset): UInt = {
     if (enableCCT) {
       val m = Module(new CreateInstMeta)
@@ -238,7 +239,7 @@ object TaggedTrace {
   }
 
   def updateInstPos(seq: InstSeqNum, pos: UInt, en: Bool, clock: Clock, reset: Reset) {
-    if (enableCCT) {
+    if (enableCCT) VerificationLayers.db {
       val m = Module(new UpdateInstPos)
       m.io.clock := clock
       m.io.reset := reset
@@ -257,7 +258,7 @@ object TaggedTrace {
   }
 
   def updateInstMeta(seq: InstSeqNum, meta: UInt, data: UInt, en: Bool, clock: Clock, reset: Reset) {
-    if (enableCCT) {
+    if (enableCCT) VerificationLayers.db {
       val m = Module(new UpdateInstMeta)
       m.io.clock := clock
       m.io.reset := reset
@@ -277,7 +278,7 @@ object TaggedTrace {
   }
 
   def commitInstMeta(order_id: UInt, sn: UInt, block_size: UInt, en: Bool, clock: Clock, reset: Reset) {
-    if (enableCCT) {
+    if (enableCCT) VerificationLayers.db {
       val m = Module(new CommitInstMeta)
       m.io.clock := clock
       m.io.reset := reset

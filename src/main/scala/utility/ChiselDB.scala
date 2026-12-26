@@ -162,7 +162,7 @@ class Table[T <: Record](val envInFPGA: Boolean, val tableName: String, val hw: 
   }
 
   def log(data: T, en: Bool, site: String = "", clock: Clock, reset: Reset): Unit = {
-    if(!envInFPGA){
+    if (!envInFPGA) VerificationLayers.db {
       val cnt = RegInit(0.U(64.W))
       cnt := cnt + 1.U
       if (ChiselDB.isGSIM) {

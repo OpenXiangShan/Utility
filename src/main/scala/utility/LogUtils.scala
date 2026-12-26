@@ -17,7 +17,8 @@
 package utility
 
 import chisel3._
-import chisel3.reflect.DataMirror.isVisible
+import chisel3.probe
+import chisel3.reflect.DataMirror.{hasProbeTypeModifier, isVisible}
 import chisel3.util.experimental.BoringUtils.{bore, tapAndRead}
 import chisel3.experimental.BaseModule
 import org.chipsalliance.cde.config.{Field, Parameters}
@@ -65,7 +66,10 @@ class LogPerfIO extends Bundle {
 
 private[utility] trait XSLogTap {
   def tapOrGet[T <: Data](data: T)(implicit p: Parameters): T = {
-    if (isVisible(data))
+    if (hasProbeTypeModifier(data)) {
+      if (isVisible(data)) probe.read(data)
+      else tapAndRead(data)
+    } else if (isVisible(data))
       data
     else if (p(LogUtilsOptionsKey).enableXMR)
       tapAndRead(data)
@@ -90,7 +94,7 @@ object XSLog extends XSLogTap {
         data ++= subdata
       }
       case y: FirrtlFormat => {
-        data += WireInit(y.bits)
+        data += VerificationLayers.exportIfInDebug(WireInit(y.bits))
         if      (y.isInstanceOf[Decimal])     fmt += "%d"
         else if (y.isInstanceOf[Hexadecimal]) fmt += "%x"
         else if (y.isInstanceOf[Binary])      fmt += "%b"
@@ -104,7 +108,11 @@ object XSLog extends XSLogTap {
 
   // Access source Data in or not in current Module, called in LogPerfEndpoint to wrap boring wires
   def tapInfos(implicit p: Parameters): Seq[LogPerfParam] = {
-    logInfos.toSeq.map { info =>
+    tapMatching(_ => true)
+  }
+
+  private[utility] def tapMatching(select: LogPerfParam => Boolean)(implicit p: Parameters): Seq[LogPerfParam] = {
+    logInfos.iterator.filter(select).toVector.map { info =>
       info.copy(
         cond = tapOrGet(info.cond),
         data = info.data.map(tapOrGet _)
@@ -133,7 +141,7 @@ object XSLog extends XSLogTap {
           assert(false.B) //assert at current module for better error location
         }
       }
-      logInfos.addOne(LogPerfParam(debugLevel, prefix, cond, fmt, data, moduleTag))
+      logInfos.addOne(LogPerfParam(debugLevel, prefix, VerificationLayers.exportIfInDebug(cond), fmt, data, moduleTag))
     }
   }
 
@@ -143,8 +151,20 @@ object XSLog extends XSLogTap {
   }
 
   def collect(ctrl: LogPerfIO)(implicit p: Parameters): Unit = {
-    val logEndpoint = Module(new LogPerfEndpoint())
-    logEndpoint.io := ctrl
+    if (VerificationLayers.isEnabled) {
+      require(p(LogUtilsOptionsKey).enableXMR, "Verification layers require enableXMR for Log/Perf collection")
+      VerificationLayers.perf {
+        val perfEndpoint = VerificationLayers.elideNestedLayers { Module(new PerfEndpoint()) }
+        perfEndpoint.io := ctrl
+      }
+      VerificationLayers.log {
+        val logEndpoint = VerificationLayers.elideNestedLayers { Module(new LogEndpoint()) }
+        logEndpoint.io := ctrl
+      }
+    } else {
+      val logEndpoint = Module(new LogPerfEndpoint())
+      logEndpoint.io := ctrl
+    }
   }
 
   def collect(timer: UInt, logEnable: Bool, clean: Bool, dump: Bool)(implicit p: Parameters): Unit = {
@@ -201,9 +221,9 @@ object XSWarn extends LogHelper(XSLogLevel.WARN)
 
 object XSError extends LogHelper(XSLogLevel.ERROR)
 
-private class LogPerfEndpoint()(implicit p: Parameters) extends Module {
+private abstract class LogPerfEndpointBase(includePerf: Boolean, includeLog: Boolean)(implicit p: Parameters) extends Module {
   val io = IO(Input(new LogPerfIO))
-  def concatAndPrint(infos: Seq[LogPerfParam]): Unit = {
+  private def concatAndPrint(infos: Seq[LogPerfParam]): Unit = {
     infos.grouped(1000).foreach { infos =>
       val pable = infos.map { info =>
         val commonInfo = p"[${info.debugLevel}][time=${io.timer}] ${info.moduleTag}: "
@@ -213,24 +233,41 @@ private class LogPerfEndpoint()(implicit p: Parameters) extends Module {
     }
   }
 
-  // To collect deferred call from XSPerf/..., invoke all registered caller
-  XSLog.invokeCallerWithClock(io, reset, clock)
-  XSLog.invokeCaller(io)
-  // Group printfs with same cond to reduce system tasks for better thread schedule
-  XSLog.tapInfos.groupBy(_.cond).values.foreach { infos =>
-    val cond = infos.head.cond
-    val errs = infos.filter(_.debugLevel == XSLogLevel.ERROR)
-    if (!errs.isEmpty) {
-      when (cond) {
-        concatAndPrint(errs)
-        // assert at local module for better error location
+  private def emit(entries: Seq[LogPerfParam]): Unit = {
+    // Group printfs with same cond to reduce system tasks for better thread schedule
+    entries.groupBy(_.cond).values.foreach { infos =>
+      val cond = infos.head.cond
+      val errs = infos.filter(_.debugLevel == XSLogLevel.ERROR)
+      if (!errs.isEmpty) {
+        when (cond) {
+          concatAndPrint(errs)
+          // assert at local module for better error location
+        }
       }
-    }
-    val logs = infos.filterNot(_.debugLevel == XSLogLevel.ERROR)
-    if (!logs.isEmpty) {
-      when(io.logEnable && cond) {
-        concatAndPrint(logs)
+      val logs = infos.filterNot(_.debugLevel == XSLogLevel.ERROR)
+      if (!logs.isEmpty) {
+        when(io.logEnable && cond) {
+          concatAndPrint(logs)
+        }
       }
     }
   }
+
+  if (includePerf) {
+    // To collect deferred call from XSPerf/..., invoke all registered caller
+    XSLog.invokeCallerWithClock(io, reset, clock)
+    XSLog.invokeCaller(io)
+  }
+
+  val entries = (includePerf, includeLog) match {
+    case (true, true)   => XSLog.tapInfos
+    case (true, false)  => XSLog.tapMatching(_.debugLevel == XSLogLevel.PERF)
+    case (false, true)  => XSLog.tapMatching(_.debugLevel != XSLogLevel.PERF)
+    case (false, false) => Seq.empty
+  }
+  emit(entries)
 }
+
+private class LogPerfEndpoint()(implicit p: Parameters) extends LogPerfEndpointBase(true, true)
+private class PerfEndpoint()(implicit p: Parameters) extends LogPerfEndpointBase(true, false)
+private class LogEndpoint()(implicit p: Parameters) extends LogPerfEndpointBase(false, true)
