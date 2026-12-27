@@ -19,7 +19,13 @@ import chisel3._
 import chisel3.util._
 import chisel3.util.experimental.BoringUtils
 
-/** One single-clock snapshot. Read requests are accepted only while frozen. */
+/** Single-clock snapshot readback interface (reads accepted while frozen, 1 cycle after `capture` drops).
+  *
+  * - `read -> valid/data` has 1-cycle latency (requires `index < count`).
+  * - `parts == 0`: compact 64-bit entries; `parts > 0`: `parts` 128-bit slices per entry.
+  * - `pack > 1`: requires `part == 0`, returns a `pack`-aligned row (low `index` bits ignored).
+  * - `clear` does not erase RAM; mask stale tail lanes in the last packed row with `count`.
+  */
 class PldmTraceIO extends Bundle {
   val capture = Input(Bool())
   val clear = Input(Bool())
@@ -49,7 +55,7 @@ object PldmTrace extends HasTableUtils {
   def init(tables: Set[String], entries: Int, overrides: Map[String, Int] = Map.empty): Unit = {
     require(overrides.keySet.subsetOf(tables), s"Unselected trace depth overrides: ${overrides.keySet -- tables}")
     (entries +: overrides.values.toSeq).foreach { n =>
-      require(n >= 2 && n <= (1 << 24) && isPow2(n), s"Invalid trace depth: $n")
+      require(n >= 4 && n <= (1 << 24) && isPow2(n), s"Invalid trace depth: $n")
     }
     selected = tables
     sources = Vector.empty
@@ -80,12 +86,23 @@ object PldmTrace extends HasTableUtils {
     require(columns.nonEmpty && widths.sum <= 128 * 65536 - stampBits, s"invalid record width for $table")
     val prefix = if (stampBits == 32) "STAMP:32," else ""
     val layout = prefix + columns.zip(widths).map { case (c, w) => s"${c.field.toUpperCase}:$w" }.mkString(",")
-    val event = Cat(valid, Cat(columns.reverse.map(_.value)), stamp.pad(stampBits)(stampBits - 1, 0))
-    sources :+= Source(table, site, layout, event, firstOnly, stampBits)
+    val payload = Cat(columns.reverse.map(_.value) :+ stamp.pad(stampBits)(stampBits - 1, 0))
+    // Register events in the producer's own clock domain with a 1-bit toggle so gated cycles
+    // (top-level pause or local ClockGate) never produce duplicate writes on an ungated traceClock.
+    val tick = RegInit(false.B)
+    val armed = RegInit(false.B)
+    val latched = Reg(UInt(payload.getWidth.W))
+    when(valid) {
+      tick := !tick
+      armed := true.B
+      latched := payload
+    }
+    sources :+= Source(table, site, layout, Cat(tick, armed, latched), firstOnly, stampBits)
   }
 
   /** Call once in the common clock domain after constructing all producers.
-    * Pass traceClock when the recorder runs on an ungated master clock while the DUT may be paused.
+    * Pass `traceClock` when the recorder runs on an ungated master clock while producers may be
+    * clock-gated (top-level pause or local `ClockGate`).
     */
   def connect(port: PldmTraceIO, traceClock: Option[Clock] = None): Unit = {
     val missing = selected -- sources.map(_.table)
@@ -97,94 +114,91 @@ object PldmTrace extends HasTableUtils {
     }.mkString(s"PLDM1\t$defaultDepth$capacities\n", "", "")
     FileRegisters.remove(ManifestFile)
     FileRegisters.add(ManifestFile, manifest)
-    val recClock = traceClock.getOrElse(Module.clock)
-    withClock(recClock) {
+    withClock(traceClock.getOrElse(Module.clock)) {
       port.banks := sources.size.U
       port.parts := 0.U
       port.pack := 1.U
       port.count := 0.U
       port.dropped := 0.U
-      val responses = sources.zipWithIndex.map { case (s, i) =>
-        val event = BoringUtils.bore(s.event)
-        val width = event.getWidth - 1
-        val compact64 = s.stampBits == 32 && width <= 64
-        val parts = if (compact64) 0 else (width + 127) / 128
-        val depth = depths.getOrElse(s.table, defaultDepth)
-        val pack = if (compact64) {
-          if (depth >= 16) 8 else if (depth >= 8) 4 else if (depth >= 4) 2 else 1
-        } else if (parts == 1 && depth >= 8) 4
-        else if (parts == 1 && depth >= 4) 2
-        else if (parts == 2 && depth >= 4) 2
-        else 1
-        val count = RegInit(0.U(log2Ceil(depth + 1).W))
-        val lost = RegInit(0.U(32.W))
-        val active = port.bank === i.U
-        when(active) {
-          port.parts := parts.U
-          port.pack := pack.U
-          port.count := count
-          port.dropped := lost
-        }
-        // Only opt-in producers with first-occurrence semantics may elide repeats.
-        // Compare consecutive valid events in one bank, even across idle cycles.
-        val write = port.capture && event(width)
-        val duplicate = if (s.firstOnly) {
-          val key = event(width - 1, s.stampBits)
-          val previous = RegEnable(key, write)
-          val seen = RegInit(false.B)
-          when(port.clear) {
-            seen := false.B
-          }.elsewhen(write) {
-            seen := true.B
-          }
-          seen && previous === key
-        } else false.B
-        val doWrite = !port.clear && write && !duplicate
-        when(port.clear) {
-          count := 0.U
-          lost := 0.U
-        }.elsewhen(write && !duplicate) {
-          when(count < depth.U) {
-            count := count + 1.U
-          }.elsewhen(!lost.andR) {
-            lost := lost + 1.U
-          }
-        }
-        val (readValid, result) = if (pack > 1) {
-          val laneBits = log2Ceil(pack)
-          val mem = SyncReadMem(depth / pack, Vec(pack, UInt(width.W)))
-          when(doWrite && count < depth.U) {
-            val addr = count(log2Ceil(depth) - 1, laneBits)
-            val lane = count(laneBits - 1, 0)
-            mem.write(addr, VecInit(Seq.fill(pack)(event(width - 1, 0))), UIntToOH(lane).asBools)
-          }
-          val read = active && port.part === 0.U && port.read && !port.capture && !port.clear && port.index < count
-          val words = mem.read(port.index(log2Ceil(depth) - 1, laneBits), read)
-          val slotBits = if (compact64) 64 else parts * 128
-          val packed = Cat(words.reverse.map(_.pad(slotBits)))
-          (RegNext(read, false.B), packed.pad(512))
-        } else {
-          val mem = SyncReadMem(depth, UInt(width.W))
-          when(doWrite && count < depth.U) {
-            mem.write(count(log2Ceil(depth) - 1, 0), event(width - 1, 0))
-          }
-          val read = active && (if (compact64) port.part === 0.U else port.part < parts.U) &&
-            port.read && !port.capture && !port.clear && port.index < count
-          val word = mem.read(port.index(log2Ceil(depth) - 1, 0), read)
-          val padded = word.pad(if (compact64) 64 else parts * 128)
-          val slice = if (compact64 || parts == 1) padded else {
-            val slices = VecInit.tabulate(parts)(j => padded(128 * j + 127, 128 * j))
-            slices(RegNext(port.part(log2Ceil(parts) - 1, 0)))
-          }
-          (RegNext(read, false.B), slice.pad(512))
-        }
-        val almostFull = count >= (depth - 1).U
-        (readValid -> result, almostFull)
-      }
+      val capture = RegNext(port.capture, false.B)
+      val frozen = !port.capture && !capture && !port.clear
+      val responses = sources.zipWithIndex.map { case (s, i) => connectBank(port, s, i, capture, frozen) }
       val readResponses = responses.map(_._1)
       port.valid := readResponses.map(_._1).reduce(_ || _)
       port.data := Mux1H(readResponses)
       port.almostFull := responses.map(_._2).reduce(_ || _)
     }
+  }
+
+  private def connectBank(port: PldmTraceIO, s: Source, idx: Int, capture: Bool, frozen: Bool): ((Bool, UInt), Bool) = {
+    val event = BoringUtils.bore(s.event)
+    val width = event.getWidth - 2
+    val tick = event(width + 1)
+    val armed = event(width)
+    val data = event(width - 1, 0)
+    val prevTick = RegNext(tick, false.B)
+    val compact64 = s.stampBits == 32 && width <= 64
+    val parts = if (compact64) 0 else (width + 127) / 128
+    val slotBits = if (compact64) 64 else parts * 128
+    val depth = depths.getOrElse(s.table, defaultDepth)
+    val depthBits = log2Ceil(depth)
+    val pack = if (slotBits <= 256) (512 / slotBits).min(depth / 2) else 1
+    val count = RegInit(0.U(log2Ceil(depth + 1).W))
+    val lost = RegInit(0.U(32.W))
+    val active = port.bank === idx.U
+    when(active) {
+      port.parts := parts.U
+      port.pack := pack.U
+      port.count := count
+      port.dropped := lost
+    }
+    // Only opt-in producers with first-occurrence semantics may elide repeats.
+    // Compare consecutive valid events in one bank, even across idle cycles.
+    val write = capture && armed && (tick =/= prevTick)
+    val duplicate = if (s.firstOnly) {
+      val key = data(width - 1, s.stampBits)
+      val previous = RegEnable(key, write)
+      val seen = RegInit(false.B)
+      when(port.clear) {
+        seen := false.B
+      }.elsewhen(write) {
+        seen := true.B
+      }
+      seen && previous === key
+    } else false.B
+    val doWrite = !port.clear && write && !duplicate
+    when(port.clear) {
+      count := 0.U
+      lost := 0.U
+    }.elsewhen(doWrite) {
+      when(count < depth.U) {
+        count := count + 1.U
+      }.elsewhen(!lost.andR) {
+        lost := lost + 1.U
+      }
+    }
+    val memWrite = doWrite && count < depth.U
+    val canRead = active && port.read && frozen && port.index < count
+    val (readValid, result) = if (pack > 1) {
+      val laneBits = log2Ceil(pack)
+      val mem = SyncReadMem(depth / pack, Vec(pack, UInt(width.W)))
+      when(memWrite) {
+        mem.write(count(depthBits - 1, laneBits), VecInit(Seq.fill(pack)(data)), UIntToOH(count(laneBits - 1, 0)).asBools)
+      }
+      val read = canRead && port.part === 0.U
+      val words = mem.read(port.index(depthBits - 1, laneBits), read)
+      (RegNext(read, false.B), Cat(words.reverse.map(_.pad(slotBits))).pad(512))
+    } else {
+      // With depth >= 4, pack == 1 only occurs for wide entries (parts >= 3).
+      val mem = SyncReadMem(depth, UInt(width.W))
+      when(memWrite) {
+        mem.write(count(depthBits - 1, 0), data)
+      }
+      val read = canRead && port.part < parts.U
+      val word = mem.read(port.index(depthBits - 1, 0), read).pad(slotBits)
+      val slices = VecInit.tabulate(parts)(j => word(128 * j + 127, 128 * j))
+      (RegNext(read, false.B), slices(RegNext(port.part(log2Ceil(parts) - 1, 0))).pad(512))
+    }
+    ((readValid -> result), count >= (depth - 2).U)
   }
 }
