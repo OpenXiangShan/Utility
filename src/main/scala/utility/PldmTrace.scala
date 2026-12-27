@@ -61,14 +61,8 @@ object PldmTrace extends HasTableUtils {
   def enabled: Boolean = selected.nonEmpty
   def accepts(table: String): Boolean = selected.contains(table)
 
-  // Match get_columns order, including nested records and Vec indices.
-  private def leaves(data: Data): Seq[UInt] = data match {
-    case r: Record => r.elements.values.toSeq.flatMap(leaves)
-    case v: Vec[_] => v.toSeq.flatMap(leaves)
-    case e: Element => Seq(e.asUInt).filter(_.getWidth > 0)
-  }
-
   def log(table: String, site: String, data: Record, en: Bool, clock: Clock, reset: Reset): Unit = {
+    if (!accepts(table)) return
     withClockAndReset(clock, reset) {
       val stamp = RegInit(0.U(48.W))
       stamp := stamp + 1.U
@@ -78,16 +72,15 @@ object PldmTrace extends HasTableUtils {
 
   def record(table: String, site: String, data: Record, valid: Bool, stamp: UInt,
              firstOnly: Boolean = false, stampBits: Int = 48): Unit = {
+    if (!accepts(table)) return
     require(stampBits == 48 || stampBits == 32, s"unsupported stampBits: $stampBits")
     require(table.matches("[A-Za-z_][A-Za-z0-9_]*") && !site.exists("\t\r\n".contains(_)))
     val columns = get_columns(data, "")
-    val fields = leaves(data)
-    require(fields.nonEmpty && fields.map(_.getWidth).sum <= 128 * 65536 - stampBits, s"invalid record width for $table")
-    val widths = fields.flatMap(f => (0 until f.getWidth by 64).map(i => math.min(64, f.getWidth - i)))
-    require(widths.size == columns.size)
+    val widths = columns.map(c => c.high - c.low + 1)
+    require(columns.nonEmpty && widths.sum <= 128 * 65536 - stampBits, s"invalid record width for $table")
     val prefix = if (stampBits == 32) "STAMP:32," else ""
     val layout = prefix + columns.zip(widths).map { case (c, w) => s"${c.field.toUpperCase}:$w" }.mkString(",")
-    val event = Cat(valid, Cat(fields.reverse), stamp.pad(stampBits)(stampBits - 1, 0))
+    val event = Cat(valid, Cat(columns.reverse.map(_.value)), stamp.pad(stampBits)(stampBits - 1, 0))
     sources :+= Source(table, site, layout, event, firstOnly, stampBits)
   }
 
