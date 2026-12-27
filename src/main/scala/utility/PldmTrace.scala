@@ -40,6 +40,7 @@ class PldmTraceIO extends Bundle {
 object PldmTrace extends HasTableUtils {
   private case class Source(table: String, site: String, layout: String, event: UInt,
                             firstOnly: Boolean, stampBits: Int)
+  private val ManifestFile = "pldm-trace.tsv"
   private var sources = Vector.empty[Source]
   private var selected = Set.empty[String]
   private var defaultDepth = 0
@@ -54,6 +55,7 @@ object PldmTrace extends HasTableUtils {
     sources = Vector.empty
     defaultDepth = entries
     depths = overrides
+    FileRegisters.remove(ManifestFile)
   }
 
   def enabled: Boolean = selected.nonEmpty
@@ -100,7 +102,8 @@ object PldmTrace extends HasTableUtils {
     val manifest = sources.zipWithIndex.map { case (s, i) =>
       s"$i\t${s.table}\t${s.site}\t${s.layout}\n"
     }.mkString(s"PLDM1\t$defaultDepth$capacities\n", "", "")
-    FileRegisters.add("pldm-trace.tsv", manifest)
+    FileRegisters.remove(ManifestFile)
+    FileRegisters.add(ManifestFile, manifest)
     val recClock = traceClock.getOrElse(Module.clock)
     withClock(recClock) {
       port.banks := sources.size.U
