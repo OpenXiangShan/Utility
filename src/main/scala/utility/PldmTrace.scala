@@ -87,7 +87,7 @@ object PldmTrace extends HasTableUtils {
     require(widths.size == columns.size)
     val prefix = if (stampBits == 32) "STAMP:32," else ""
     val layout = prefix + columns.zip(widths).map { case (c, w) => s"${c.field.toUpperCase}:$w" }.mkString(",")
-    val event = Cat(valid, Cat(fields.reverse), stamp(stampBits - 1, 0))
+    val event = Cat(valid, Cat(fields.reverse), stamp.pad(stampBits)(stampBits - 1, 0))
     sources :+= Source(table, site, layout, event, firstOnly, stampBits)
   }
 
