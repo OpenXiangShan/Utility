@@ -130,7 +130,7 @@ object TLLogger {
     log.data := d.data.asTypeOf(log.data)
   }
 
-  def track(in: TLBundle, edge: TLEdgeIn, clock: Clock, reset: Reset)(name: String) = {
+  def track(in: TLBundle, edge: TLEdgeIn, clock: Clock, reset: Reset)(name: String): Unit = VerificationLayers.db {
     val numClients = edge.client.endSourceId
 
     // Acquire/Get -> Grant

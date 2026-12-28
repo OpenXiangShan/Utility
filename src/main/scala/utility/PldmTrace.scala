@@ -17,7 +17,6 @@ package utility
 
 import chisel3._
 import chisel3.util._
-import chisel3.util.experimental.BoringUtils
 
 /** Single-clock snapshot readback interface (reads accepted while frozen, 1 cycle after `capture` drops).
   *
@@ -70,15 +69,22 @@ object PldmTrace extends HasTableUtils {
   def log(table: String, site: String, data: Record, en: Bool, clock: Clock, reset: Reset): Unit = {
     if (!accepts(table)) return
     withClockAndReset(clock, reset) {
-      val stamp = RegInit(0.U(48.W))
-      stamp := stamp + 1.U
-      record(table, site, data, en && !reset.asBool, stamp)
+      recordImpl(table, site, data, en && !reset.asBool, firstOnly = false, stampBits = 48) {
+        val stamp = RegInit(0.U(48.W))
+        stamp := stamp + 1.U
+        stamp
+      }
     }
   }
 
   def record(table: String, site: String, data: Record, valid: Bool, stamp: UInt,
              firstOnly: Boolean = false, stampBits: Int = 48): Unit = {
     if (!accepts(table)) return
+    recordImpl(table, site, data, valid, firstOnly, stampBits)(stamp)
+  }
+
+  private def recordImpl(table: String, site: String, data: Record, valid: Bool,
+                         firstOnly: Boolean, stampBits: Int)(stampGen: => UInt): Unit = {
     require(stampBits == 48 || stampBits == 32, s"unsupported stampBits: $stampBits")
     require(table.matches("[A-Za-z_][A-Za-z0-9_]*") && !site.exists("\t\r\n".contains(_)))
     val columns = get_columns(data, "")
@@ -86,23 +92,29 @@ object PldmTrace extends HasTableUtils {
     require(columns.nonEmpty && widths.sum <= 128 * 65536 - stampBits, s"invalid record width for $table")
     val prefix = if (stampBits == 32) "STAMP:32," else ""
     val layout = prefix + columns.zip(widths).map { case (c, w) => s"${c.field.toUpperCase}:$w" }.mkString(",")
-    val payload = Cat(columns.reverse.map(_.value) :+ stamp.pad(stampBits)(stampBits - 1, 0))
-    // Register events in the producer's own clock domain with a 1-bit toggle so gated cycles
-    // (top-level pause or local ClockGate) never produce duplicate writes on an ungated traceClock.
-    val tick = RegInit(false.B)
-    val armed = RegInit(false.B)
-    val latched = Reg(UInt(payload.getWidth.W))
-    when(valid) {
-      tick := !tick
-      armed := true.B
-      latched := payload
+    val payloadWidth = widths.sum + stampBits
+    val event = VerificationLayers.expose(UInt((payloadWidth + 2).W), VerificationLayers.ChiselDB) { out =>
+      val payload = Cat(columns.reverse.map(_.value) :+ stampGen.pad(stampBits)(stampBits - 1, 0))
+      // Register events in the producer's own clock domain with a 1-bit toggle so gated cycles
+      // (top-level pause or local ClockGate) never produce duplicate writes on an ungated traceClock.
+      val tick = RegInit(false.B)
+      val armed = RegInit(false.B)
+      val latched = Reg(UInt(payloadWidth.W))
+      when(valid) {
+        tick := !tick
+        armed := true.B
+        latched := payload
+      }
+      out := Cat(tick, armed, latched)
     }
-    sources :+= Source(table, site, layout, Cat(tick, armed, latched), firstOnly, stampBits)
+    sources :+= Source(table, site, layout, event, firstOnly, stampBits)
   }
 
   /** Call once in the common clock domain after constructing all producers.
     * Pass `traceClock` when the recorder runs on an ungated master clock while producers may be
     * clock-gated (top-level pause or local `ClockGate`).
+    * When `VerificationLayers` is enabled, invoke `connect` (together with its `PldmTraceIO`
+    * consumer, e.g., an in-layer GFIFO reader) inside `VerificationLayers.db`.
     */
   def connect(port: PldmTraceIO, traceClock: Option[Clock] = None): Unit = {
     val missing = selected -- sources.map(_.table)
@@ -131,7 +143,7 @@ object PldmTrace extends HasTableUtils {
   }
 
   private def connectBank(port: PldmTraceIO, s: Source, idx: Int, capture: Bool, frozen: Bool): ((Bool, UInt), Bool) = {
-    val event = BoringUtils.bore(s.event)
+    val event = VerificationLayers.tap(s.event)
     val width = event.getWidth - 2
     val tick = event(width + 1)
     val armed = event(width)
