@@ -32,10 +32,13 @@ trait HasPerfEvents { this: RawModule =>
   val perfEvents: Seq[(String, UInt)]
 
   lazy val io_perf: Vec[PerfEvent] = IO(Output(Vec(perfEvents.length, new PerfEvent)))
-  def generatePerfEvent(noRegNext: Option[Seq[Int]] = None): Unit = {
+  def generatePerfEvent(
+    noRegNext: Option[Seq[Int]] = None,
+    delay: Int = 2
+  ): Unit = {
     for (((out, (name, counter)), i) <- io_perf.zip(perfEvents).zipWithIndex) {
       require(!name.contains("/"))
-      out.value := RegNext(RegNext(counter))
+      out.value := DelayN(counter, delay)
       if (noRegNext.isDefined && noRegNext.get.contains(i)) {
         out.value := counter
       }
@@ -51,10 +54,13 @@ trait HasPerfEventInfos { this: RawModule =>
   val perfEvents: Seq[PerfEventInfo]
 
   lazy val io_perf: Vec[PerfEvent] = IO(Output(Vec(perfEvents.length, new PerfEvent)))
-  def generatePerfEvent(noRegNext: Option[Seq[Int]] = None): Unit = {
+  def generatePerfEvent(
+    noRegNext: Option[Seq[Int]] = None,
+    delay: Int = 2
+  ): Unit = {
     for (((out, event), i) <- io_perf.zip(perfEvents).zipWithIndex) {
       require(!event.name.contains("/"))
-      out.value := RegNext(RegNext(event.value))
+      out.value := DelayN(event.value, delay)
       if (noRegNext.isDefined && noRegNext.get.contains(i)) {
         out.value := event.value
       }
@@ -67,7 +73,10 @@ trait HasPerfEventInfos { this: RawModule =>
   def getPerf: Vec[PerfEvent] = io_perf
 }
 
-class HPerfCounter(val numPCnt: Int)(implicit p: Parameters) extends Module with HasPerfEventInfos {
+class HPerfCounter(
+  val numPCnt: Int,
+  outputDelay: Int = 2
+)(implicit p: Parameters) extends Module with HasPerfEventInfos {
   val io = IO(new Bundle {
     val hpm_event   = Input(UInt(64.W))
     val events_sets = Input(Vec(numPCnt, new PerfEvent))
@@ -98,28 +107,36 @@ class HPerfCounter(val numPCnt: Int)(implicit p: Parameters) extends Module with
   val selected = combineEvents(event_step_0_reg, event_step_1_reg, event_op_2_reg)
 
   val perfEvents = Seq(("selected", selected).withDescription("Combined increment selected by one mhpmevent register."))
-  generatePerfEvent()
+  generatePerfEvent(delay = outputDelay)
 }
 
-class HPerfMonitor(numCSRPCnt: Int, numPCnt: Int)(implicit p: Parameters) extends Module with HasPerfEventInfos {
+class HPerfMonitor(
+  numCSRPCnt: Int,
+  numPCnt: Int,
+  outputDelay: Int = 2
+)(implicit p: Parameters) extends Module with HasPerfEventInfos {
   val io = IO(new Bundle {
     val hpm_event   = Input(Vec(numCSRPCnt, UInt(64.W)))
     val events_sets = Input(Vec(numPCnt, new PerfEvent))
   })
 
   val perfEvents = io.hpm_event.zipWithIndex.map { case (hpm, i) =>
-    val hpc = Module(new HPerfCounter(numPCnt))
+    val hpc = Module(new HPerfCounter(numPCnt, outputDelay))
     hpc.io.events_sets <> io.events_sets
     hpc.io.hpm_event   := hpm
     val selected = hpc.getPerfEventInfos.head
     selected.withName(s"${selected.name}_$i")
   }
-  generatePerfEvent()
+  generatePerfEvent(delay = outputDelay)
 }
 
 object HPerfMonitor {
-  def apply(hpm_event: Seq[UInt], events_sets: Seq[PerfEvent])(implicit p: Parameters): HPerfMonitor = {
-    val hpm = Module(new HPerfMonitor(hpm_event.length, events_sets.length))
+  def apply(
+    hpm_event: Seq[UInt],
+    events_sets: Seq[PerfEvent],
+    outputDelay: Int = 2
+  )(implicit p: Parameters): HPerfMonitor = {
+    val hpm = Module(new HPerfMonitor(hpm_event.length, events_sets.length, outputDelay))
     hpm.io.hpm_event := hpm_event
     hpm.io.events_sets := events_sets
     hpm
