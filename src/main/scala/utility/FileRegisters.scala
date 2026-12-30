@@ -9,6 +9,10 @@ object FileRegisters {
     files = (filename, () => contents) +: files
   }
 
+  def remove(filename: String): Unit = {
+    files = files.filterNot(_._1 == filename)
+  }
+
   def contains(filename: String): Boolean = {
     files.foldLeft(false)((t, s) => {s._1 == filename | t})
   }
