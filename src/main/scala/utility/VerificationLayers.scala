@@ -148,13 +148,18 @@ object VerificationLayers {
     }
   }
 
-  /** Tap the unique required probe exposed under `key` within the current module's subtree. */
-  def tap[T <: Data](key: ProbeKey[T]): T = {
-    val caller = currentModuleOrThrow("tap", key)
+  private def collectEntries[T <: Data](op: String, key: ProbeKey[T]): (BaseModule, Seq[ProbeEntry]) = {
+    val caller = currentModuleOrThrow(op, key)
     val entries = Option(probeRegistry.value)
       .flatMap(_.get(key))
       .map(_.filter(e => isDescendantOrSelf(e.owner, caller)).toSeq)
       .getOrElse(Seq.empty)
+    (caller, entries)
+  }
+
+  /** Tap the unique required probe exposed under `key` within the current module's subtree. */
+  def tap[T <: Data](key: ProbeKey[T]): T = {
+    val (caller, entries) = collectEntries("tap", key)
     require(
       entries.size == 1,
       s"VerificationLayers.tap(${key.name}) expected 1 probe under ${caller.desiredName}, found ${entries.size}",
@@ -162,6 +167,17 @@ object VerificationLayers {
     val entry = entries.head
     entry.tapped = true
     tap(entry.data.asInstanceOf[T])
+  }
+
+  /** Tap all required probes exposed under `key` within the current module's subtree, in exposure order. */
+  def tapAll[T <: Data](key: ProbeKey[T]): Seq[T] = {
+    val (caller, entries) = collectEntries("tapAll", key)
+    require(
+      entries.nonEmpty,
+      s"VerificationLayers.tapAll(${key.name}) expected at least 1 probe under ${caller.desiredName}, found 0",
+    )
+    entries.foreach(_.tapped = true)
+    entries.map(e => tap(e.data.asInstanceOf[T]))
   }
 
   /** Export a local signal created directly inside the current module's active layer block as a
