@@ -98,7 +98,7 @@ class HPerfCounter(val numPCnt: Int)(implicit p: Parameters) extends Module with
   val selected = combineEvents(event_step_0_reg, event_step_1_reg, event_op_2_reg)
 
   val perfEvents = Seq(("selected", selected).withDescription("Combined increment selected by one mhpmevent register."))
-  generatePerfEvent()
+  generatePerfEvent(noRegNext = Some(Seq(0)))
 }
 
 class HPerfMonitor(numCSRPCnt: Int, numPCnt: Int)(implicit p: Parameters) extends Module with HasPerfEventInfos {
@@ -112,9 +112,9 @@ class HPerfMonitor(numCSRPCnt: Int, numPCnt: Int)(implicit p: Parameters) extend
     hpc.io.events_sets <> io.events_sets
     hpc.io.hpm_event   := hpm
     val selected = hpc.getPerfEventInfos.head
-    selected.withName(s"${selected.name}_$i")
+    selected.copy(value = RegNext(selected.value)).withName(s"${selected.name}_$i")
   }
-  generatePerfEvent()
+  generatePerfEvent(noRegNext = Some((0 until perfEvents.length).toSeq))
 }
 
 object HPerfMonitor {
