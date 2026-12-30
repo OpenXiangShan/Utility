@@ -218,7 +218,7 @@ object TaggedTrace {
 
   private object DpiBackend extends Backend {
     override def tick(clock: Clock, reset: Reset): Unit = {
-      if (!ChiselDB.isGSIM) {
+      if (!ChiselDB.isGSIM) VerificationLayers.db {
         val m = Module(new GlobalSimNegedge)
         m.io.clock := clock
         m.io.reset := reset
@@ -226,6 +226,7 @@ object TaggedTrace {
       }
     }
 
+    // Returns a sequence number consumed by the pipeline, so it cannot live inside a read-only layer.
     override def createInstMetaAtFetch(order_id: UInt, pc: UInt, code: UInt, en: Bool, clock: Clock, reset: Reset): UInt = {
       val m = Module(new CreateInstMeta)
       m.io.clock := clock
@@ -237,36 +238,39 @@ object TaggedTrace {
       m.io.sn
     }
 
-    override def updateInstPos(seq: InstSeqNum, pos: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {
-      val m = Module(new UpdateInstPos)
-      m.io.clock := clock
-      m.io.reset := reset
-      m.io.en := en
-      m.io.sn := seq.seqNum
-      m.io.uopIdx := seq.uopIdx
-      m.io.pos := pos
-    }
+    override def updateInstPos(seq: InstSeqNum, pos: UInt, en: Bool, clock: Clock, reset: Reset): Unit =
+      VerificationLayers.db {
+        val m = Module(new UpdateInstPos)
+        m.io.clock := clock
+        m.io.reset := reset
+        m.io.en := en
+        m.io.sn := seq.seqNum
+        m.io.uopIdx := seq.uopIdx
+        m.io.pos := pos
+      }
 
-    override def updateInstMeta(seq: InstSeqNum, meta: UInt, data: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {
-      val m = Module(new UpdateInstMeta)
-      m.io.clock := clock
-      m.io.reset := reset
-      m.io.en := en
-      m.io.sn := seq.seqNum
-      m.io.uopIdx := seq.uopIdx
-      m.io.meta := meta
-      m.io.data := data
-    }
+    override def updateInstMeta(seq: InstSeqNum, meta: UInt, data: UInt, en: Bool, clock: Clock, reset: Reset): Unit =
+      VerificationLayers.db {
+        val m = Module(new UpdateInstMeta)
+        m.io.clock := clock
+        m.io.reset := reset
+        m.io.en := en
+        m.io.sn := seq.seqNum
+        m.io.uopIdx := seq.uopIdx
+        m.io.meta := meta
+        m.io.data := data
+      }
 
-    override def commitInstMeta(order_id: UInt, sn: UInt, block_size: UInt, en: Bool, clock: Clock, reset: Reset): Unit = {
-      val m = Module(new CommitInstMeta)
-      m.io.clock := clock
-      m.io.reset := reset
-      m.io.en := en
-      m.io.order_id := order_id
-      m.io.sn_first := sn
-      m.io.block_num_insts := block_size
-    }
+    override def commitInstMeta(order_id: UInt, sn: UInt, block_size: UInt, en: Bool, clock: Clock, reset: Reset): Unit =
+      VerificationLayers.db {
+        val m = Module(new CommitInstMeta)
+        m.io.clock := clock
+        m.io.reset := reset
+        m.io.en := en
+        m.io.order_id := order_id
+        m.io.sn_first := sn
+        m.io.block_num_insts := block_size
+      }
   }
 
   private var backend: Option[Backend] = None
