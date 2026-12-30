@@ -67,7 +67,8 @@ trait HasPerfEventInfos { this: RawModule =>
   def getPerf: Vec[PerfEvent] = io_perf
 }
 
-class HPerfCounter(val numPCnt: Int)(implicit p: Parameters) extends Module with HasPerfEventInfos {
+class HPerfCounter(val numPCnt: Int, val fast: Boolean = false)(implicit p: Parameters)
+  extends Module with HasPerfEventInfos {
   val io = IO(new Bundle {
     val hpm_event   = Input(UInt(64.W))
     val events_sets = Input(Vec(numPCnt, new PerfEvent))
@@ -98,28 +99,42 @@ class HPerfCounter(val numPCnt: Int)(implicit p: Parameters) extends Module with
   val selected = combineEvents(event_step_0_reg, event_step_1_reg, event_op_2_reg)
 
   val perfEvents = Seq(("selected", selected).withDescription("Combined increment selected by one mhpmevent register."))
-  generatePerfEvent()
+  // fast mode keeps a single output register in HPerfMonitor to shorten HPM event latency.
+  generatePerfEvent(noRegNext = if (fast) Some(Seq(0)) else None)
 }
 
-class HPerfMonitor(numCSRPCnt: Int, numPCnt: Int)(implicit p: Parameters) extends Module with HasPerfEventInfos {
+class HPerfMonitor(numCSRPCnt: Int, numPCnt: Int, val fast: Boolean = false)(implicit p: Parameters)
+  extends Module with HasPerfEventInfos {
   val io = IO(new Bundle {
     val hpm_event   = Input(Vec(numCSRPCnt, UInt(64.W)))
     val events_sets = Input(Vec(numPCnt, new PerfEvent))
   })
 
   val perfEvents = io.hpm_event.zipWithIndex.map { case (hpm, i) =>
-    val hpc = Module(new HPerfCounter(numPCnt))
+    val hpc = Module(new HPerfCounter(numPCnt, fast))
     hpc.io.events_sets <> io.events_sets
     hpc.io.hpm_event   := hpm
     val selected = hpc.getPerfEventInfos.head
-    selected.withName(s"${selected.name}_$i")
+    if (fast) {
+      selected.copy(value = RegNext(selected.value)).withName(s"${selected.name}_$i")
+    } else {
+      selected.withName(s"${selected.name}_$i")
+    }
   }
-  generatePerfEvent()
+  if (fast) {
+    generatePerfEvent(noRegNext = Some((0 until perfEvents.length).toSeq))
+  } else {
+    generatePerfEvent()
+  }
 }
 
 object HPerfMonitor {
-  def apply(hpm_event: Seq[UInt], events_sets: Seq[PerfEvent])(implicit p: Parameters): HPerfMonitor = {
-    val hpm = Module(new HPerfMonitor(hpm_event.length, events_sets.length))
+  def apply(
+    hpm_event: Seq[UInt],
+    events_sets: Seq[PerfEvent],
+    fast: Boolean = false,
+  )(implicit p: Parameters): HPerfMonitor = {
+    val hpm = Module(new HPerfMonitor(hpm_event.length, events_sets.length, fast))
     hpm.io.hpm_event := hpm_event
     hpm.io.events_sets := events_sets
     hpm
